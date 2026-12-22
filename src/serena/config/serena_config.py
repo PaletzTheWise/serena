@@ -218,6 +218,31 @@ class ModeSelectionDefinitionWithAddedModes(ModeSelectionDefinition):
     added_modes: Sequence[str] | None = None
 
 
+@dataclass
+class BashWhitelistEntry:
+    subcommand: str
+    cwd: str
+
+    def __post_init__(self):
+        self.subcommand_pattern()
+        self.cwd_pattern('')
+
+    def subcommand_pattern(self) -> re.Pattern:
+        return re.compile(self.subcommand)
+
+    def cwd_pattern(self, project_root) -> re.Pattern:
+        return re.compile(self.cwd.replace('$1', re.escape(project_root)))
+
+    def match(self, command : str, cwd : str, project_root: str) -> bool:
+        return bool(self.subcommand_pattern().fullmatch(command) and self.cwd_pattern(project_root).fullmatch(cwd))
+
+    def info(self) -> dict[str, str]:
+        return {
+            "subcommand" : self.subcommand,
+            "cwd" : self.cwd
+        }
+
+
 class AgentInterface(Enum):
     """
     The interface through which the agent (LLM) accesses Serena's functionality.
@@ -338,6 +363,7 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
     encoding: str = DEFAULT_SOURCE_FILE_ENCODING
     activation_command: str | None = None
     activation_command_timeout: float = 180.0
+    additional_bash_whitelist: list[BashWhitelistEntry] = field(default_factory=list)
 
     # internal fields which are not mapped to/from the configuration file (must start with "_")
     _local_override_keys: list[str] = field(default_factory=list)
@@ -636,6 +662,7 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
         excluded_apis = data.get("excluded_apis") or []
         included_apis = data.get("included_apis") or []
         additional_workspace_folders = data.get("ls_additional_workspace_folders") or []
+        additional_bash_whitelist = [BashWhitelistEntry(**entry) for entry in data.get("additional_bash_whitelist") or []]
 
         if "base_modes" in data and data["base_modes"] is not None:
             log.warning("The base_modes setting in project.yml is deprecated and will be ignored.")
@@ -667,6 +694,7 @@ class ProjectConfig(SharedConfig, ModeSelectionDefinitionWithAddedModes):
             activation_command=data.get("activation_command"),
             activation_command_timeout=activation_command_timeout,
             _local_override_keys=local_override_keys,
+            additional_bash_whitelist=additional_bash_whitelist,
         )
 
     def _to_yaml_dict(self) -> dict:
@@ -975,6 +1003,8 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
     0 disables the budget (no early stopping). Negative values are invalid.
     """
 
+    bash_whitelist: list[BashWhitelistEntry] = field(default_factory=list)
+
     # *** fields that are NOT mapped to/from the configuration file ***
 
     _loaded_commented_yaml: CommentedMap | None = None
@@ -989,7 +1019,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
     # *** static members ***
 
     CONFIG_FILE = "serena_config.yml"
-    CONFIG_FIELDS_WITH_TYPE_CONVERSION = {"projects", "language_backend", "agent_interface", "line_ending"}
+    CONFIG_FIELDS_WITH_TYPE_CONVERSION = {"projects", "language_backend", "agent_interface", "line_ending", "bash_whitelist"}
 
     # *** methods ***
     @classmethod
@@ -1171,6 +1201,14 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
         else:
             num_migrations += 1
             instance.line_ending = get_dataclass_default(SerenaConfig, "line_ending")
+
+        # determine bash whitelist
+        try:
+            bash_whitelist_value = loaded_commented_yaml.get("bash_whitelist")
+            if bash_whitelist_value:
+                instance.bash_whitelist = [BashWhitelistEntry(**entry) for entry in bash_whitelist_value]
+        except Exception as e:
+            raise SerenaConfigError(f"Invalid fied bash_whitelist: {e}") from e
 
         # migrate deprecated "gui_log_level" field if necessary
         if "gui_log_level" in loaded_commented_yaml:
@@ -1461,6 +1499,8 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
 
         # convert line ending to string
         commented_yaml["line_ending"] = self.line_ending.value
+
+        commented_yaml["bash_whitelist"] = [dataclasses.asdict(entry) for entry in self.bash_whitelist]
 
         # transfer comments from the template file
         # NOTE: The template file now uses leading comments, but we previously used trailing comments,
